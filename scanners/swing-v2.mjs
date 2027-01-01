@@ -3,20 +3,20 @@
  * NSE swing-trade scanner. Zero dependencies. Needs Node 18+. Run after 4 PM IST (post market close):
  *   node nse-swing-scanner.mjs
  *
- * STOCK FILTER (the only one): a stock is considered only if
+ * STOCK TREND FILTER: a stock is considered only if
  *   1. its close is above the 200-day EMA and 20 EMA > 200 EMA,
  *   2. it shows higher highs and higher lows (swing structure, moves of at least 4%), and
- *   3. breakout signals occur on the latest completed candle and have relative volume >= --min-volume.
+ *   3. confirmed breakout signals occur on the latest completed candle and have relative volume >= --min-volume; unconfirmed READY setups are watchlist only.
  * Relative volume is latest volume / average volume over the prior 20 sessions.
  *
- * SETUPS (each gets its own ranked list; stocks that appear in several are shown first):
+ * SETUPS (each gets its own ranked list; stocks are separated by entry-quality status):
  *   1. Minervini - VCP: pullbacks that keep getting tighter, then a break above the pivot
  *   2. O'Neil    - cup-with-handle and flat-base breakouts
  *   3. Classic   - resistance breakout, double bottom, inverse head & shoulders
  *   4. Nison     - bullish candle (hammer, engulfing, piercing, morning star) at support
  *   5. Elder     - pullback to the 20-day EMA, entry when price takes out yesterday's high
- * Trade limits (not stock filters): stop no more than 8% away, not more than 5% above the pivot.
- * Risk (Tharp / Elder): every pick gets a stop, targets and a position size from --capital and --risk.
+ * Entry quality limits: 2% trigger extension, 5% EMA20 extension, 3% daily rise, 8% five-session rise, max 1.8x prior ATR14; structural risk <=8%. READY is a watchlist, not an entry.
+ * Only fresh signals get reference stops, targets and sizing. All thresholds are experimental.
  *
  * Backtest: --backtest 5 scans as of day 1 of the last 5 trading days, then shows how each pick moved on days 2-5 (short diagnostic only)
  *   (stops and Target 1 are simulated on the daily highs and lows).
@@ -36,8 +36,9 @@ const CFG = {
   minPrice: 20, minTurnover: 5e7, concurrency: 8, top: 10, minBreakoutVol: 1.3,  // liquidity floor so picks are tradable (--min-turnover 0 turns it off)
   minBars: 210,           // history needed for a meaningful 200-day EMA
   swingPct: 0.04,         // a swing high/low must move at least 4% (ignores noise)
-  lookback: 3,            // breakout must be within the last N candles
-  maxExtension: 0.05,     // trade limit: skip if price is >5% above the pivot
+  lookback: 1,            // latest completed candle only
+  maxExtension: 0.02, maxEMA20: 0.05, maxDayRise: 0.03, maxFiveRise: 0.08,
+  maxATR: 1.8, maxRisk: 0.08, minRR: 1.5, readyDistance: 0.02, readyRange: 0.06,
   capital: 500000, riskPct: 1, maxPosPct: 25,   // Tharp / Elder: fixed-fraction risk, cap on one position
 };
 const argv = process.argv.slice(2);
@@ -49,6 +50,12 @@ CFG.concurrency = +opt('--concurrency', CFG.concurrency);
 CFG.capital = +opt('--capital', CFG.capital);
 CFG.riskPct = +opt('--risk', CFG.riskPct);
 CFG.minBreakoutVol = +opt('--min-volume', CFG.minBreakoutVol);
+for (const [flagName, key] of [['--max-extension','maxExtension'],['--max-ema20','maxEMA20'],['--max-day-rise','maxDayRise'],['--max-five-rise','maxFiveRise'],['--max-risk','maxRisk']]) {
+  if (flag(flagName)) CFG[key] = +opt(flagName, 0) / 100;
+  if (!(CFG[key] > 0 && CFG[key] <= 0.5)) throw new Error(flagName+' must be a percentage between 0 and 50');
+}
+CFG.maxATR = +opt('--max-atr', CFG.maxATR);
+if (!(CFG.maxATR > 0) || !Number.isInteger(CFG.top) || CFG.top < 1) throw new Error('Invalid max ATR or top limit');
 if (!(CFG.capital > 0) || !(CFG.riskPct > 0 && CFG.riskPct <= 2) || !(CFG.minBreakoutVol >= 0)) {
   console.error('Use positive --capital, --risk between 0 and 2, and non-negative --min-volume.'); process.exit(1);
 }
@@ -226,21 +233,68 @@ const gate = (x, needE20 = true) => {
 const volRatio = (b, j) => { const a = mean(b.slice(Math.max(0, j - 20), j).map((z) => z.v)); return a > 0 ? b[j].v / a : 0; };
 const breakoutVolumeOk = (b, j) => volRatio(b, j) >= CFG.minBreakoutVol;
 
-function mkHit(strategy, setup, why, x, j, o) {
-  if (j !== x.n - 1) return null; // signal must be on the latest completed candle
-  const last = x.b[x.n - 1].c, risk = last - o.stop;
-  if (!(risk > 0)) return null;
-  const t1 = o.t1 ?? last + 2 * risk, t2 = o.t2 ?? last + 3 * risk;
-  return { strategy, setup, why, ticker: x.t, symbol: x.t.replace(/\.(NS|BO)$/, ''), entry: last, stop: o.stop, t1, t2,
-    riskPct: risk / last * 100, rr: (t1 - last) / risk, sigIdx: j, pivot: o.pivot ?? null, vol: volRatio(x.b, j),
-    e20: (last / x.e20[x.n - 1] - 1) * 100, e200: (last / x.e200[x.n - 1] - 1) * 100, score: o.score, pat: o.pat || null };
+// Entry quality is computed on the signal date using only candles available then.
+// ATR benchmark excludes the signal candle so a large candle cannot inflate its own threshold.
+const pctChange = (a,b) => a / b - 1;
+const trueRange = (b,i) => Math.max(b[i].h-b[i].l,Math.abs(b[i].h-b[i-1].c),Math.abs(b[i].l-b[i-1].c));
+function quality(x,trigger) {
+  const {b,n} = x, j=n-1, close=b[j].c;
+  const priorATR = mean(Array.from({length:14},(_,k)=>trueRange(b,j-14+k)));
+  const m={extension:pctChange(close,trigger),emaDist:pctChange(close,x.e20[j]),day:pctChange(close,b[j-1].c),five:pctChange(close,b[j-5].c),atrRatio:priorATR>0?trueRange(b,j)/priorATR:Infinity};
+  const reasons=[];
+  if (m.extension>CFG.maxExtension+1e-10) reasons.push('Above trigger by more than '+(CFG.maxExtension*100)+'%');
+  if (m.emaDist>CFG.maxEMA20+1e-10) reasons.push('Too far above EMA20');
+  if (m.day>CFG.maxDayRise+1e-10) reasons.push('Signal-day rise too large');
+  if (m.five>CFG.maxFiveRise+1e-10) reasons.push('Five-session rise too large');
+  if (m.atrRatio>CFG.maxATR) reasons.push('Signal candle too large vs prior ATR14');
+  return {...m,reasons};
+}
+const isFresh = h => h.status==='FRESH_BREAKOUT'||h.status==='FRESH_RECOVERY';
+const orderStatus = h => isFresh(h)?0:h.status==='READY'?1:2;
+const compareHit = (a,b) => orderStatus(a)-orderStatus(b)||b.score-a.score||a.symbol.localeCompare(b.symbol);
+const better = (a,b) => a && (!b || compareHit(a,b)<0);
+function baseHit(strategy,setup,why,x,j,o,q,status,score) {
+  const last=x.b[j].c;
+  return {strategy,setup,why,ticker:x.t,symbol:x.t.replace(/\.(NS|BO)$/,''),entry:last,close:last,signalDate:x.b[j].d,
+    stop:null,t1:null,t2:null,riskPct:null,rr:null,sigIdx:j,pivot:o.pivot??o.trigger,trigger:o.trigger??o.pivot,
+    maxEntry:null,vol:volRatio(x.b,j),e20:q.emaDist*100,e200:(last/x.e200[j]-1)*100,
+    extension:q.extension*100,dayPct:q.day*100,fivePct:q.five*100,atrRatio:q.atrRatio,
+    status,score,reasons:q.reasons,pat:o.pat||null};
+}
+function mkHit(strategy,setup,why,x,j,o) {
+  if (j!==x.n-1) return null;
+  const last=x.b[j].c, trigger=o.trigger??o.pivot;
+  if (!(trigger>0 && last>trigger && o.stop>0 && o.stop<last)) return null;
+  const q=quality(x,trigger), risk=last-o.stop, t1=o.t1??last+2*risk, t2=o.t2??last+3*risk;
+  if (risk/last>CFG.maxRisk+1e-10) q.reasons.push('Structural stop exceeds risk limit');
+  if ((t1-last)/risk<CFG.minRR) q.reasons.push('Insufficient reference reward/risk');
+  // A later opening price above any of these caps is outside this reference setup.
+  const maxEntry=Math.min(trigger*(1+CFG.maxExtension),x.e20[j]*(1+CFG.maxEMA20),
+    o.stop/(1-CFG.maxRisk),(t1+CFG.minRR*o.stop)/(1+CFG.minRR));
+  if (last>maxEntry+1e-8 && !q.reasons.length) q.reasons.push('Above maximum reference entry');
+  const score=o.score-15*Math.max(0,q.extension)-8*Math.max(0,q.emaDist)-3*Math.max(0,q.five)-3*Math.max(0,q.atrRatio-1);
+  const status=q.reasons.length?'EXTENDED':(['elder','nison'].includes(strategy)?'FRESH_RECOVERY':'FRESH_BREAKOUT');
+  const h=baseHit(strategy,setup,why,x,j,{...o,trigger},q,status,score);
+  if (isFresh(h)) Object.assign(h,{stop:o.stop,t1,t2,riskPct:risk/last*100,rr:(t1-last)/risk,maxEntry});
+  return h;
+}
+// READY is an untriggered consolidation near the actual setup pivot, with no entry/stop/qty.
+function readyHit(strategy,setup,why,x,o) {
+  const {b,n}=x, j=n-1,last=b[j].c,pivot=o.pivot;
+  if (!(pivot>0 && last<=pivot && last>=pivot*(1-CFG.readyDistance))) return null;
+  const recent=b.slice(-5), range=(Math.max(...recent.map(z=>z.h))-Math.min(...recent.map(z=>z.l)))/pivot;
+  if (range>CFG.readyRange || b.slice(-5).some(z=>z.c>pivot*1.001)) return null;
+  const q=quality(x,pivot);
+  if(q.reasons.length) return null;
+  return baseHit(strategy,setup,why+' Still below the pivot; wait for a separately confirmed breakout.',x,j,
+    {...o,trigger:pivot},q,'READY',o.score-30*Math.abs(q.extension)-20*range);
 }
 
 // ---- setup 1: Minervini VCP -----------------------------------------------------------------------
 function minervini(x) {
   const { b, n } = x, last = b[n - 1].c;
   if (!gate(x)) return null;
-  const off = n - 140, z = zigzag(b.slice(off), 0.035).map((p) => ({ ...p, i: p.i + off }));
+  const off = n - 140, z = zigzag(b.slice(off, -1), 0.035).map((p) => ({ ...p, i: p.i + off }));
   const conts = [];
   for (let m = 0; m + 1 < z.length; m++)
     if (z[m].t === 'H' && z[m + 1].t === 'L') conts.push({ hI: z[m].i, hP: z[m].p, lI: z[m + 1].i, lP: z[m + 1].p, d: (z[m].p - z[m + 1].p) / z[m].p });
@@ -249,17 +303,19 @@ function minervini(x) {
   const seq = conts.slice(k);
   if (seq.length < 2 || seq[seq.length - 1].d > 0.12) return null;
   const lastC = seq[seq.length - 1], pivot = lastC.hP;
-  let best = null;
+  const pts = seq.flatMap((c,q)=>[{i:c.hI,y:c.hP,label:'H'+(q+1),top:true},{i:c.lI,y:c.lP,label:'L'+(q+1)}]);
+  const pat={pts,lines:[[{i:lastC.hI,y:pivot},{i:-1,y:pivot}]]};
+  let best=readyHit('minervini','VCP near pivot','Contracting pullbacks ('+seq.map(c=>(c.d*100).toFixed(0)+'%').join(' → ')+')',x,{pivot,score:10+seq.length,pat});
   for (let j = n - 1; j < n; j++) {
-    if (!(b[j].c > pivot * 1.001 && b[j - 1].c <= pivot) || (last - pivot) / pivot > CFG.maxExtension || !breakoutVolumeOk(b, j)) continue;
-    const stop = Math.max(lastC.lP * 0.99, last * 0.925);
+    if (!(b[j].c > pivot * 1.001 && b[j - 1].c <= pivot) || !breakoutVolumeOk(b, j)) continue;
+    const stop = lastC.lP * 0.99; // never move structural stop up merely to satisfy risk
     const score = 10 + seq.length + (CFG.lookback - (n - 1 - j)) - (last - stop) / last * 20;
-    const pts = seq.flatMap((c, q) => [{ i: c.hI, y: c.hP, label: 'H' + (q + 1), top: true }, { i: c.lI, y: c.lP, label: 'L' + (q + 1) }]);
+    
     const h = mkHit('minervini', 'VCP pivot breakout',
       `Trend is up (above the 200-day and 20-day EMA, higher highs and higher lows). Pullbacks kept tightening (${seq.map((c) => (c.d * 100).toFixed(0) + '%').join(' → ')}), ` +
       `then price closed above the pivot ₹${f2(pivot)}.`,
       x, j, { stop, pivot, score, pat: { pts, lines: [[{ i: lastC.hI, y: pivot }, { i: -1, y: pivot }]] } });
-    if (h && (!best || h.score > best.score)) best = h;
+    if (better(h,best)) best = h;
   }
   return best;
 }
@@ -306,13 +362,16 @@ function oneil(x) {
   let best = null;
   for (let j = n - 1; j < n; j++) {
     const base = cupHandle(b, j - 1) || flatBase(b, j - 1);
-    if (!base || !(b[j].c > base.pivot * 1.001) || (last - base.pivot) / base.pivot > CFG.maxExtension || !breakoutVolumeOk(b, j)) continue;
-    const stop = Math.max(base.stopRef * 0.99, last * 0.92); // O'Neil: cut losses at 7-8%
+    if (!base) continue;
+    const ready=readyHit('oneil',base.name+' near pivot',base.desc,x,{pivot:base.pivot,score:12,pat:{pts:base.pts,lines:base.lines}});
+    if (better(ready,best)) best=ready;
+    if (!(b[j].c > base.pivot * 1.001 && b[j-1].c <= base.pivot) || !breakoutVolumeOk(b, j)) continue;
+    const stop = base.stopRef * 0.99; // reject wide structural risk instead of tightening artificially
     const score = 10 + (base.name === 'Cup with handle' ? 2 : 1) + (CFG.lookback - (n - 1 - j)) - (last - stop) / last * 20;
     const h = mkHit('oneil', base.name + ' breakout',
       `${base.desc} Price closed above the buy point ₹${f2(base.pivot)}. Trend is up: above the 200-day and 20-day EMA, with higher highs and higher lows.`,
       x, j, { stop, pivot: base.pivot, score, t1: last * 1.2, t2: last * 1.25, pat: { pts: base.pts, lines: base.lines } });
-    if (h && (!best || h.score > best.score)) best = h;
+    if (better(h,best)) best = h;
   }
   return best;
 }
@@ -324,19 +383,20 @@ function planLong(last, level, lv) {
   if (above.length) target = Math.min(...above);
   else { const below = lv.filter((q) => q.p < level).map((q) => q.p); target = level + (level - (below.length ? Math.max(...below) : level * 0.92)); }
   const risk = last - stop;
-  if (risk <= 0 || risk / last > 0.08 || (target - last) / risk < 1.5) return null;
+  if (risk <= 0) return null; // quality gate will classify wide risk / poor R:R
   return { stop, target };
 }
 function classic(x) {
   const { b, n, lv3 } = x, last = b[n - 1].c;
   if (!gate(x)) return null;
   let best = null;
-  const take = (h) => { if (h && (!best || h.score > best.score)) best = h; };
+  const take = h => { if (better(h,best)) best=h; };
   for (let j = n - 1; j < n; j++) {
     const xx = b[j], y = b[j - 1], ago = n - 1 - j;
-    if (!breakoutVolumeOk(b, j)) continue;
-    for (const L of lv3) {
-      if (!(y.c <= L.p && xx.c > L.p * 1.002 && last > L.p && (last - L.p) / L.p <= CFG.maxExtension)) continue;
+    for (const L of findLevels(b.slice(-121,-1),3)) {
+      take(readyHit('classic','Recent resistance near pivot','Recent level tested '+L.n+' times.',x,
+        {pivot:L.p,score:6+Math.min(L.n,5),pat:{pts:[],lines:[[{i:Math.max(0,n-121),y:L.p},{i:-1,y:L.p}]]}}));
+      if (!breakoutVolumeOk(b,j) || !(y.c<=L.p && xx.c>L.p*1.002)) continue;
       const pl = planLong(last, L.p, lv3);
       if (!pl) continue;
       take(mkHit('classic', 'Resistance breakout',
@@ -351,7 +411,7 @@ function classic(x) {
     if (a < minI || c - a < 10 || c - a > 60) continue;
     const l1 = b[a].l, l2 = b[c].l, pk = peak(a, c), neck = b[pk].h, low = Math.min(l1, l2);
     if (Math.abs(l2 - l1) / l1 > 0.03 || (neck - low) / neck < 0.05) continue;
-    cands.push({ name: 'Double bottom breakout', neck: () => neck, height: neck - low, rightLow: l2,
+    cands.push({ name: 'Double bottom breakout', neck: () => neck, height: neck - low, rightLow: l2, rightIdx:c,
       desc: `Double bottom: price held ₹${f2(l1)} and ₹${f2(l2)} twice, neckline ₹${f2(neck)}.`,
       pts: [{ i: a, y: l1, label: 'Low 1' }, { i: c, y: l2, label: 'Low 2' }, { i: pk, y: neck, label: 'Neckline', top: true }],
       lines: [[{ i: pk, y: neck }, { i: -1, y: neck }]] });
@@ -364,7 +424,7 @@ function classic(x) {
     const p1 = peak(a, h), p2 = peak(h, c), y1 = b[p1].h, y2 = b[p2].h;
     if (Math.abs(y2 - y1) / y1 > 0.05) continue;
     const neck = (q) => y1 + (y2 - y1) * (q - p1) / (p2 - p1);
-    cands.push({ name: 'Inverse head & shoulders breakout', neck, height: neck(h) - lh, rightLow: lc,
+    cands.push({ name: 'Inverse head & shoulders breakout', neck, height: neck(h) - lh, rightLow: lc, rightIdx:c,
       desc: `Inverse head & shoulders: left shoulder ₹${f2(la)}, head ₹${f2(lh)}, right shoulder ₹${f2(lc)}.`,
       pts: [{ i: a, y: la, label: 'Left shoulder' }, { i: h, y: lh, label: 'Head' }, { i: c, y: lc, label: 'Right shoulder' },
             { i: p1, y: y1, label: 'Neckline', top: true }, { i: p2, y: y2, label: '', top: true }],
@@ -372,12 +432,14 @@ function classic(x) {
   }
   for (const c of cands) {
     const nkNow = c.neck(n - 1);
+    if(n-1-c.rightIdx>35 || !(nkNow>0)) continue;
+    take(readyHit('classic',c.name.replace('breakout','near pivot'),c.desc,x,{pivot:nkNow,score:10,pat:{pts:c.pts,lines:c.lines}}));
     for (let j = n - 1; j < n; j++) {
       const xx = b[j], y = b[j - 1], ago = n - 1 - j;
       if (!breakoutVolumeOk(b, j)) continue;
-      if (!(y.c <= c.neck(j - 1) && xx.c > c.neck(j) * 1.002 && last > nkNow && (last - nkNow) / nkNow <= CFG.maxExtension)) continue;
-      const stop = Math.max(c.rightLow * 0.99, nkNow * 0.96), target = nkNow + c.height, risk = last - stop;
-      if (risk <= 0 || risk / last > 0.08 || (target - last) / risk < 1.5) continue;
+      if (!(y.c <= c.neck(j - 1) && xx.c > c.neck(j) * 1.002 && last > nkNow)) continue;
+      const stop = c.rightLow * 0.99, target = nkNow + c.height, risk = last - stop;
+      if (risk <= 0) continue;
       take(mkHit('classic', c.name, `${c.desc} Closed above the neckline. Trend filter passed: above the 200-day and 20-day EMA, with higher highs and higher lows. Target is the pattern height added to the neckline.`,
         x, j, { stop, t1: target, t2: last + (target - last) * 1.5, pivot: nkNow,
           score: 8 + (CFG.lookback - ago) + Math.min((target - last) / risk, 4), pat: { pts: c.pts, lines: c.lines } }));
@@ -413,36 +475,42 @@ function nison(x) {
     if (!sup) continue;
     const near = (e) => Math.abs(bc.low - e) / e <= 0.015, conf = near(x.e20[j]) ? '20-day EMA' : near(x.e200[j]) ? '200-day EMA' : null;
     const stop = bc.low * 0.99, risk = last - stop;
-    if (risk <= 0 || risk / last > 0.08) continue;
+    if (risk <= 0) continue;
     const above = lv2.filter((q) => q.p > last * 1.01).map((q) => q.p), t1 = above.length ? Math.min(...above) : last + 2 * risk;
-    if ((t1 - last) / risk < 1.5) continue;
+    
     const score = bc.w + Math.min(sup.n, 6) * 0.5 + (ago === 1 ? 2 : 0) + (conf ? 1.5 : 0) + Math.min((t1 - last) / risk, 4);
     const h = mkHit('nison', `${bc.name[0].toUpperCase() + bc.name.slice(1)} at support`,
       `A ${bc.name} formed after a decline, right at support ₹${f2(sup.p)} (held ${sup.n} times), inside an uptrend (above the 200-day EMA, higher highs and higher lows).` +
       (conf ? ` The ${conf} sits in the same zone, adding confluence. ` : ' ') +
       'Today closed above yesterday’s pattern high, providing the confirmation candle.',
-      x, n - 1, { stop, t1, t2: Math.max(last + 3 * risk, t1 + risk), pivot: sup.p, score,
+      x, n - 1, { stop, t1, t2: Math.max(last + 3 * risk, t1 + risk), pivot: sup.p, trigger:b[j].h, score,
         pat: { pts: [{ i: j, y: bc.low, label: bc.name }], lines: [[{ i: Math.max(0, j - 40), y: sup.p }, { i: -1, y: sup.p }]] } });
-    if (h && (!best || h.score > best.score)) best = h;
+    if (better(h,best)) best = h;
   }
   return best;
 }
 
 // ---- setup 5: pullback to the 20-day EMA (Elder-style) ---------------------------------------------
 function elder(x) {
-  const { b, n } = x, last = b[n - 1].c;
-  if (!gate(x, false)) return null;                                                              // uptrend: above the 200-day EMA, higher highs and higher lows
-  const tag = Math.min(...b.slice(-6).map((z, q) => (z.l - x.e20[n - 6 + q]) / x.e20[n - 6 + q]));
-  if (tag > 0.02 || !(last > x.e20[n - 1])) return null;                                         // pullback reached the 20-day EMA zone and price is back above it
-  if (!(last > b[n - 2].h)) return null;                                                         // entry: price takes out yesterday's high
-  const stop = Math.min(...b.slice(-5).map((z) => z.l)) * 0.995, risk = last - stop;
-  if (risk <= 0 || risk / last > 0.08) return null;
-  const low5 = b.slice(-6, -1).reduce((m, z, q) => (z.l < b[n - 6 + m].l ? q : m), 0);
-  return mkHit('elder', 'Pullback to 20-day EMA in uptrend',
-    `Uptrend intact (above the 200-day EMA, higher highs and higher lows). Price pulled back to the 20-day EMA zone, closed back above it, and just took out yesterday’s high. Stop sits under the pullback low.`,
-    x, n - 1, { stop, t1: last + 2 * risk, t2: Math.max(Math.max(...b.slice(-20).map((z) => z.h)), last + 3 * risk),
-      score: 8 + Math.max(0, 0.02 - tag) * 100 + (n - 1 > 0 ? 2 : 0),
-      pat: { pts: [{ i: n - 6 + low5, y: b[n - 6 + low5].l, label: 'Pullback low' }], lines: [] } });
+  const {b,n}=x,j=n-1,last=b[j].c;
+  if(!gate(x,false)) return null;
+  const start=n-6;
+  const dist=i=>(b[i].l-x.e20[i])/x.e20[i];
+  // Require a shallow touch before the signal (not a deep penetration).
+  if (Array.from({length:6},(_,k)=>start+k).some(i=>dist(i)<-0.02)) return null;
+  const touches=Array.from({length:5},(_,k)=>start+k).filter(i=>Math.abs(dist(i))<=0.02);
+  if(!touches.length) return null;
+  const first=touches[0], confirm=i=>b[i].c>x.e20[i]&&b[i].c>b[i-1].h;
+  // Today's confirmation must be the first since the touch; suppress repeat signals.
+  if (!confirm(j)||Array.from({length:j-first},(_,k)=>first+k).some(confirm)) return null;
+  const pullback=b.slice(first,j+1), low=Math.min(...pullback.map(z=>z.l));
+  const stop=low*0.995,risk=last-stop;
+  if(!(risk>0)) return null;
+  const closest=Math.min(...touches.map(i=>Math.abs(dist(i))));
+  const lowIdx=first+pullback.findIndex(z=>z.l===low);
+  return mkHit('elder','Fresh EMA20 recovery','Shallow EMA20 touch followed by the first qualifying recovery close; structural stop under the same pullback.',x,j,
+    {stop,t1:last+2*risk,t2:last+3*risk,trigger:b[j-1].h,pivot:x.e20[j],score:10+2*(1-closest/0.02),
+      pat:{pts:[{i:lowIdx,y:low,label:'Pullback low'}],lines:[]}});
 }
 
 const STRATEGIES = [
@@ -467,10 +535,9 @@ function chartScript(id, x, hits) {
   const lo = Math.min(...v.map((z) => z.l)), hi = Math.max(...v.map((z) => z.h));
   const line = (y, color, dash) => ({ type: 'line', xref: 'paper', yref: 'y', x0: 0, x1: 1, y0: y, y1: y, line: { color, width: 1.2, dash } });
   const lvs = x.lv3.filter((L) => L.p >= lo * 0.98 && L.p <= hi * 1.02);
-  const shapes = [...lvs.map((L) => line(L.p, 'rgba(59,91,219,.5)', 'dash')), line(h.stop, '#c8372d', 'solid'), line(h.t1, '#0f8a5f', 'solid')];
-  const ann = [...lvs.map((L) => ({ xref: 'paper', x: 1, y: L.p, text: `${f2(L.p)} (${L.n}x)`, showarrow: false, xanchor: 'left', font: { size: 10, color: '#3b5bdb' } })),
-    { xref: 'paper', x: 0, y: h.stop, text: 'Stop', showarrow: false, xanchor: 'left', yshift: -9, font: { size: 10, color: '#c8372d' } },
-    { xref: 'paper', x: 0, y: h.t1, text: 'Target 1', showarrow: false, xanchor: 'left', yshift: 9, font: { size: 10, color: '#0f8a5f' } }];
+  const shapes = [...lvs.map(L=>line(L.p,'rgba(59,91,219,.35)','dash')),line(h.trigger,'#e08a00','dash'),...(isFresh(h)?[line(h.stop,'#c8372d','solid'),line(h.t1,'#0f8a5f','solid')]:[])];
+  const ann=[{xref:'paper',x:1,y:h.trigger,text:'Trigger '+f2(h.trigger),showarrow:false,xanchor:'left',font:{size:10,color:'#e08a00'}}];
+  if(isFresh(h)) ann.push({xref:'paper',x:0,y:h.stop,text:'Stop',showarrow:false,xanchor:'left',font:{size:10,color:'#c8372d'}},{xref:'paper',x:0,y:h.t1,text:'Target 1',showarrow:false,xanchor:'left',font:{size:10,color:'#0f8a5f'}});
   const ma = (arr, name, color) => ({ type: 'scatter', mode: 'lines', name, x: v.map((z) => z.d), y: arr.slice(-120), line: { color, width: 1.4 }, hoverinfo: 'skip' });
   const traces = [
     { type: 'candlestick', x: v.map((z) => z.d), open: v.map((z) => z.o), high: v.map((z) => z.h), low: v.map((z) => z.l), close: v.map((z) => z.c),
@@ -483,7 +550,7 @@ function chartScript(id, x, hits) {
   traces.push({ type: 'scatter', mode: 'markers+text', x: [...SH, ...SL].map((p) => v[p.i - off].d), y: [...SH, ...SL].map((p) => p.p),
     text: [...SH.map(() => 'swing high'), ...SL.map(() => 'swing low')], textposition: [...SH.map(() => 'top center'), ...SL.map(() => 'bottom center')],
     marker: { size: 7, color: '#5d6b7a' }, textfont: { size: 9, color: '#5d6b7a' } });
-  for (const q of hits) if (q.sigIdx >= off)
+  for (const q of hits) if (isFresh(q) && q.sigIdx >= off)
     traces.push({ type: 'scatter', mode: 'markers', x: [b[q.sigIdx].d], y: [b[q.sigIdx].l * 0.985], marker: { symbol: 'triangle-up', size: 13, color: '#0f8a5f' }, hovertext: q.setup });
   for (const q of hits) if (q.pat) {
     const P = q.pat.pts.filter((p) => vis(p.i));
@@ -502,57 +569,39 @@ function chartScript(id, x, hits) {
   return `Plotly.newPlot(${JSON.stringify(id)},${JSON.stringify(traces)},${JSON.stringify(layout)},{responsive:true});`;
 }
 
-function buildReport(byStrat, bySymbol, ctxs, asof, scanned, regime, path, extra = '', title = null) {
-  const row = (h, i) => { const z = sizing(h); return `<tr><td>${i}</td><td><a href="#${h.symbol}">${h.symbol}</a></td><td>${h.setup}</td><td>${f2(h.entry)}</td>` +
-    `<td>${f2(h.stop)}</td><td>${f2(h.t1)}</td><td>${f2(h.t2)}</td><td>${h.riskPct.toFixed(1)}%</td><td>${h.rr.toFixed(1)}</td>` +
-    `<td>${sg(h.e20)}</td><td>${sg(h.e200)}</td><td>${h.vol.toFixed(1)}x</td><td>${z.qty}</td></tr>`; };
-  const head = '<tr><th>#</th><th>Stock</th><th>Setup</th><th>Entry</th><th>Stop</th><th>Target 1</th><th>Target 2</th><th>Risk</th><th>R:R</th><th>vs 20 EMA</th><th>vs 200 EMA</th><th>Rel vol</th><th>Qty</th></tr>';
-  const conf = [...bySymbol].filter(([, hs]) => new Set(hs.map((q) => q.strategy)).size >= 2)
-    .sort((a, c) => new Set(c[1].map((q) => q.strategy)).size - new Set(a[1].map((q) => q.strategy)).size || c[1][0].score - a[1][0].score).slice(0, 15);
-  const confHtml = conf.length ? `<table><tr><th>Stock</th><th>Setups</th><th>Entry</th><th>Stop</th></tr>${conf.map(([sym, hs]) =>
-    `<tr><td><a href="#${sym}">${sym}</a></td><td>${[...new Set(hs.map((q) => q.strategy))].map((id) => STRATEGIES.find((s) => s.id === id)?.name.split(':')[0]).join(', ')}</td><td>${f2(hs[0].entry)}</td><td>${f2(hs[0].stop)}</td></tr>`).join('')}</table>`
-    : '<p class="n">No stock showed more than one setup today.</p>';
-  const sections = STRATEGIES.map((s) => `<h2>${s.name}</h2><p class="n">Book: ${s.book}. ${byStrat[s.id].length ? '' : 'No candidates today.'}</p>` +
-    (byStrat[s.id].length ? `<table>${head}${byStrat[s.id].map((h, i) => row(h, i + 1)).join('')}</table>` : '')).join('');
-  const showSyms = new Set([...Object.values(byStrat).flat().map((h) => h.symbol), ...conf.map(([s]) => s)]);
-  const order = [...showSyms].sort((a, c) => new Set(bySymbol.get(c).map((q) => q.strategy)).size - new Set(bySymbol.get(a).map((q) => q.strategy)).size);
-  const cards = order.map((sym, i) => {
-    const hs = bySymbol.get(sym), x = ctxs.get(hs[0].ticker), h0 = hs[0];
-    const checks = [
-      ['Close above 200-day EMA', h0.entry > x.e200[x.n - 1]],
-      ['20-day EMA above 200-day EMA', x.e20[x.n - 1] > x.e200[x.n - 1]],
-      ['Higher highs', x.st.hh],
-      ['Higher lows', x.st.hl],
-      ['Latest close above 20-day EMA', h0.entry > x.e20[x.n - 1]],
-      ['Relative volume ≥ ' + CFG.minBreakoutVol.toFixed(1) + 'x (breakouts)', !/breakout/i.test(h0.setup) || h0.vol >= CFG.minBreakoutVol],
-    ];
-    const panel = `<div class="filters"><b>Filter checks</b><div class="checks">${checks.map(([label, ok]) => `<span class="check ${ok ? 'pass' : 'fail'}">${ok ? '✓' : '✕'} ${label}</span>`).join('')}</div></div>`;
-    const items = hs.map((h) => { const z = sizing(h); return `<p><b>${STRATEGIES.find((s) => s.id === h.strategy).name.split(':')[0]}: ${h.setup}</b><br>${h.why}<br>` +
-      `<span class="n">Entry ≈ ₹${f2(h.entry)} · Stop ₹${f2(h.stop)} (${h.riskPct.toFixed(1)}% risk) · Target 1 ₹${f2(h.t1)} · Target 2 ₹${f2(h.t2)} · ` +
-      `Size ${z.qty} shares (₹${Math.round(z.value).toLocaleString('en-IN')}, risking ₹${Math.round(z.atRisk).toLocaleString('en-IN')}) · ${sg(h.e20)} vs 20-day EMA · ${sg(h.e200)} vs 200-day EMA · relative volume ${h.vol.toFixed(1)}x 20-day average</span></p>`; }).join('');
-    return `<section id="${sym}"><h3>${sym}</h3>${panel}${items}<div id="c${i}"></div></section>`;
+const TREND_DESCRIPTION = 'V2: EMA20 > EMA200; close above EMA200; higher highs and higher lows.';
+const htmlEscape=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const showNum=v=>Number.isFinite(v)?f2(v):'—';
+const showPct=v=>Number.isFinite(v)?sg(v):'—';
+const statusText={READY:'Ready / watchlist',FRESH_BREAKOUT:'Fresh breakout',FRESH_RECOVERY:'Fresh recovery',EXTENDED:'Extended / filtered'};
+function buildReport(byStrat,bySymbol,ctxs,asof,scanned,regime,path,extra='',title=null) {
+  const rows=Object.values(byStrat).flat().sort(compareHit);
+  const ids=new Map([...bySymbol.keys()].map((sym,i)=>[sym,'stock-'+i]));
+  const statusSection=(name,desc,list)=>`<h2>${name} <small>(${new Set(list.map(h=>h.symbol)).size} stocks)</small></h2><p class="muted">${desc}</p>`+(list.length?
+    `<div class="table-wrap"><table><thead><tr><th>Stock</th><th>Setup</th><th>Close</th><th>Trigger</th><th>Vs trigger</th><th>Vs EMA20</th><th>1 day</th><th>5 days</th><th>TR/ATR</th><th>Max entry</th><th>Stop</th><th>Target 1</th><th>Risk</th><th>Reason</th></tr></thead><tbody>${list.map(h=>`<tr><td><a href="#${ids.get(h.symbol)}">${htmlEscape(h.symbol)}</a></td><td>${htmlEscape(h.setup)}</td><td>${showNum(h.close)}</td><td>${showNum(h.trigger)}</td><td>${showPct(h.extension)}</td><td>${showPct(h.e20)}</td><td>${showPct(h.dayPct)}</td><td>${showPct(h.fivePct)}</td><td>${showNum(h.atrRatio)}</td><td>${showNum(h.maxEntry)}</td><td>${showNum(h.stop)}</td><td>${showNum(h.t1)}</td><td>${h.riskPct==null?'—':f2(h.riskPct)+'%'}</td><td>${htmlEscape(h.reasons.join('; ')||(h.status==='READY'?'Unconfirmed; watch pivot':'Entry-quality tests passed'))}</td></tr>`).join('')}</tbody></table></div>`:'<p class="muted">No candidates in this category.</p>');
+  const ready=rows.filter(h=>h.status==='READY'), fresh=rows.filter(isFresh), extended=rows.filter(h=>h.status==='EXTENDED');
+  const order=[...new Set(rows.map(h=>h.symbol))];
+  const cards=order.map((symbol,i)=>{
+    const hs=bySymbol.get(symbol);
+    return `<section id="${ids.get(symbol)}"><h3>${htmlEscape(symbol)} <small>${htmlEscape(hs[0].signalDate)}</small></h3>${hs.map(h=>{
+      const z=isFresh(h)?sizing(h):null;
+      return `<p><strong>${htmlEscape(statusText[h.status])} · ${htmlEscape(h.setup)}</strong><br>${htmlEscape(h.why)}<br><span class="muted">Close ₹${showNum(h.close)} · Trigger ₹${showNum(h.trigger)} · ${showPct(h.e20)} vs EMA20 · Relative volume ${showNum(h.vol)}x${z?` · Max reference entry ₹${showNum(h.maxEntry)} · Stop ₹${showNum(h.stop)} · Targets ₹${showNum(h.t1)} / ₹${showNum(h.t2)} · Reference size ${z.qty} shares at signal close`:` · No trade plan · ${htmlEscape(h.reasons.join('; ')||'Breakout not confirmed')}`}</span></p>`;
+    }).join('')}<div id="chart-${i}"></div></section>`;
   }).join('');
-  const scripts = order.map((sym, i) => { const hs = bySymbol.get(sym); return chartScript('c' + i, ctxs.get(hs[0].ticker), hs); }).join('\n');
-  writeFileSync(path, `<!DOCTYPE html><html><head><meta charset="utf-8"><title>NSE swing picks ${asof}</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
-<style>body{font-family:system-ui,sans-serif;max-width:1040px;margin:auto;padding:16px;color:#14202e;line-height:1.45}
-table{border-collapse:collapse;width:100%;font-size:13px;margin-bottom:8px}td,th{border-bottom:1px solid #d5dbe2;padding:5px 7px;text-align:left}
-section{margin:26px 0;padding-top:10px;border-top:2px solid #14202e}h2{margin-top:30px}h3{margin:0 0 6px}.n{color:#5d6b7a;font-size:13px}.d{font-size:12px;color:#5d6b7a}.filters{border:1px solid #d5dbe2;border-radius:8px;padding:9px 11px;margin:8px 0 12px;font-size:13px}.checks{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.check{padding:3px 7px;border-radius:5px;background:#f2f4f7}.check.pass{color:#126b45}.check.fail{color:#b42318}
-.reg{padding:8px 12px;border-left:4px solid #3b5bdb;background:#eef1f8}</style></head><body>
-<h1>${title || 'NSE swing candidates for ' + asof}</h1>
-<p class="reg"><b>${title ? 'Backtest' : 'Market check'}:</b> ${regime}</p>${extra}
-<p>${scanned} stocks scanned. Stock filter: close above 200-day EMA, 20-day EMA above 200-day EMA, and higher highs/higher lows. Setups also require the latest close above the 20-day EMA. Breakouts require at least ${CFG.minBreakoutVol.toFixed(1)}x 20-day average volume.
-Sizing assumes capital ₹${CFG.capital.toLocaleString('en-IN')} and ${CFG.riskPct}% risk per trade (max ${CFG.maxPosPct}% of capital in one stock).
-Keep the total risk across all open trades under about 6% of capital (Elder’s 6% rule).</p>
-<h2>Shown by more than one setup</h2>${confHtml}${sections}<h2>Charts and reasons</h2>${cards}
-<p class="d">Educational scanner, not a validated trading system. Yahoo/NSE data can be incomplete or delayed; verify every chart and corporate action. Backtest output is only a short rolling-window diagnostic, excludes costs/slippage and may contain survivorship bias. Paper trade before risking capital.</p>
-<script>${scripts}</script></body></html>`);
+  const charts=order.map((symbol,i)=>chartScript('chart-'+i,ctxs.get(bySymbol.get(symbol)[0].ticker),bySymbol.get(symbol))).join('\n');
+  writeFileSync(path,`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NSE swing scanner ${asof}</title><script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script><style>body{font:15px/1.5 system-ui,sans-serif;max-width:1250px;margin:auto;padding:20px;color:#14202e}h1{font-size:28px}h2{margin-top:28px}small,.muted,.n,.d{font-size:13px;color:#586878;font-weight:normal}.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #d5dbe2;padding:8px;text-align:left;vertical-align:top}th{background:#f2f5f8}section{margin:28px 0;padding:12px 0;border-top:2px solid #d5dbe2}.reg{background:#edf3f9;padding:12px;border-left:4px solid #3b5bdb}a{color:#145a88}</style></head><body><h1>${htmlEscape(title||'NSE swing candidates — '+asof)}</h1><p>${scanned} liquid stocks evaluated on latest available session. ${htmlEscape(TREND_DESCRIPTION)}</p><p class="reg">${htmlEscape(regime)}</p><p>Experimental filters: trigger extension ≤ ${CFG.maxExtension*100}%, EMA20 distance ≤ ${CFG.maxEMA20*100}%, day rise ≤ ${CFG.maxDayRise*100}%, five-session rise ≤ ${CFG.maxFiveRise*100}%, true range ≤ ${CFG.maxATR}× prior 14-session average true range, structural stop ≤ ${CFG.maxRisk*100}% risk. Breakouts require ${CFG.minBreakoutVol}× relative volume. A next-day open above the max reference entry is outside the setup. Reference sizing assumes ₹${CFG.capital.toLocaleString('en-IN')} and ${CFG.riskPct}% risk at signal close, not an execution guarantee.</p>
+${statusSection('READY — pre-breakout watchlist','Consolidating within '+CFG.readyDistance*100+'% below a detected pivot. No entry, stop or position size yet.',ready)}
+${statusSection('FRESH — breakout / recovery','Confirmed on the latest input candle with entry-quality tests passed. Prices are reference values, not orders.',fresh)}
+${statusSection('EXTENDED — filtered signals','Detected setups rejected for extension, volatility, structural risk or reward/risk. Not counted as fresh signals.',extended)}
+${extra}<h2>Charts and setup details</h2>${cards}<p class="muted">Rule-based screening, not a validated strategy. All thresholds require historical validation; verify market data and corporate actions. A setup may appear in multiple categories if it has different strategy triggers. Each table is capped at --top per strategy and category.</p><script>${charts}</script></body></html>`);
 }
 
 // ---- backtest helpers ------------------------------------------------------------------------------
 function forward(h, fut) { // follow a pick on the days after the signal; stop is assumed to fill before target on a day that touches both
-  if (!fut.length) return null;
+  if (!fut.length || !isFresh(h)) return null;
+  const fill=fut[0].o;
+  // Conservative diagnostic: no fill if the next opening price falls below trigger or exceeds the cap.
+  if (!(fill>h.trigger && fill<=h.maxEntry && fill>h.stop && fill<h.t1)) return null;
   let exit = null, outcome = null;
   fut.forEach((z, k) => {
     if (outcome) return;
@@ -560,9 +609,9 @@ function forward(h, fut) { // follow a pick on the days after the signal; stop i
     else if (z.h >= h.t1) { exit = h.t1; outcome = `Target 1 hit day ${k + 2}`; }
   });
   if (!outcome) { exit = fut[fut.length - 1].c; outcome = `Still open on day ${fut.length + 1}`; }
-  return { closes: fut.map((z) => (z.c / h.entry - 1) * 100), d5: (fut[fut.length - 1].c / h.entry - 1) * 100, outcome,
-    R: (exit - h.entry) / (h.entry - h.stop), ret: (exit / h.entry - 1) * 100,
-    maxGain: (Math.max(...fut.map((z) => z.h)) / h.entry - 1) * 100, maxDD: (Math.min(...fut.map((z) => z.l)) / h.entry - 1) * 100 };
+  return { closes: fut.map((z) => (z.c / fill - 1) * 100), d5: (fut[fut.length - 1].c / fill - 1) * 100, outcome,
+    fill,R: (exit - fill) / (fill - h.stop), ret: (exit / fill - 1) * 100,
+    maxGain: (Math.max(...fut.map((z) => z.h)) / fill - 1) * 100, maxDD: (Math.min(...fut.map((z) => z.l)) / fill - 1) * 100 };
 }
 function backtestHtml(byStrat, bySymbol, days) {
   const col = (v) => (v == null ? '-' : `<span style="color:${v >= 0 ? '#0f8a5f' : '#c8372d'}">${sg(v)}</span>`);
@@ -579,12 +628,12 @@ function backtestHtml(byStrat, bySymbol, days) {
   const rows = [...STRATEGIES.map((s) => [s.name.split(':')[0], stat(byStrat[s.id])]), ['All picks (each stock once)', stat(uniq)]]
     .filter(([, v]) => v).map(([nm, v]) => `<tr><td>${nm}</td>${v.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('');
   const summary = `<h2>Results summary</h2><table><tr><th>Setup</th><th>Picks</th><th>Up at last day</th><th>Avg return at last day</th><th>Avg R (stop and Target 1 rules)</th><th>Stopped out</th><th>Hit Target 1</th><th>Avg worst dip</th></tr>${rows}</table>
-<p class="n">Entry is the day-1 close. R is the result divided by the risk to the stop. Stop is assumed first if stop and target are both touched in one daily candle. This short rolling-window check is not a robust backtest: it excludes costs/slippage and still uses today's available symbol universe.</p>`;
+<p class="n">Diagnostic entry is next session open only if above trigger and at or below the reference cap. Unfilled signals are excluded from statistics. R uses the actual hypothetical fill and the reference stop. Stop is assumed first if stop and target are both touched in one daily candle. This short rolling-window check is not a robust backtest: it excludes costs/slippage and still uses today's available symbol universe.</p>`;
   const heads = Array.from({ length: days - 1 }, (_, k) => `<th>Day ${k + 2}</th>`).join('');
-  const tables = STRATEGIES.map((s) => byStrat[s.id].length ? `<h3>${s.name}</h3><table><tr><th>Stock</th><th>Setup</th><th>Entry</th>${heads}<th>Best</th><th>Worst</th><th>Outcome</th><th>R</th></tr>` +
-    byStrat[s.id].map((h) => { const f = h.fwd; return `<tr><td><a href="#${h.symbol}">${h.symbol}</a></td><td>${h.setup}</td><td>${f2(h.entry)}</td>` +
+  const tables = STRATEGIES.map((s) => byStrat[s.id].length ? `<h3>${s.name}</h3><table><tr><th>Stock</th><th>Setup</th><th>Next-open fill</th>${heads}<th>Best</th><th>Worst</th><th>Outcome</th><th>R</th></tr>` +
+    byStrat[s.id].map((h) => { const f = h.fwd; return `<tr><td><a href="#${h.symbol}">${h.symbol}</a></td><td>${h.setup}</td><td>${f?f2(f.fill):'—'}</td>` +
       Array.from({ length: days - 1 }, (_, k) => `<td>${col(f?.closes[k])}</td>`).join('') +
-      `<td>${col(f?.maxGain)}</td><td>${col(f?.maxDD)}</td><td>${f ? f.outcome : '-'}</td><td>${f ? f.R.toFixed(1) : '-'}</td></tr>`; }).join('') + '</table>' : '').join('');
+      `<td>${col(f?.maxGain)}</td><td>${col(f?.maxDD)}</td><td>${f ? f.outcome : 'No eligible next-open fill'}</td><td>${f ? f.R.toFixed(1) : '-'}</td></tr>`; }).join('') + '</table>' : '').join('');
   return summary + tables;
 }
 
@@ -599,6 +648,7 @@ let all = fullAll, d1 = null, d5 = null;
 const cutAt = new Map();
 if (BT) { // cut every stock's history at day 1, so the scan cannot see the days that follow
   const ref = [...fullAll.values()].sort((a, c) => c.length - a.length)[0];
+  if (!ref || ref.length<BT) throw new Error('Insufficient history for diagnostic');
   d1 = ref[ref.length - BT].d; d5 = ref[ref.length - 1].d;
   all = new Map();
   for (const [t, b] of fullAll) {
@@ -610,7 +660,8 @@ if (BT) { // cut every stock's history at day 1, so the scan cannot see the days
   console.log(`Backtest: signals as of ${d1}, followed through ${d5}`);
 }
 
-const data = new Map([...all].filter(([, b]) => b[b.length - 1].c >= CFG.minPrice && mean(b.slice(-20).map((z) => z.c * z.v)) >= CFG.minTurnover));
+const session=[...all.values()].filter(b=>b.length).map(b=>b.at(-1).d).sort().at(-1);
+const data = new Map([...all].filter(([, b]) => b.length>=CFG.minBars && b.at(-1).d===session && b[b.length - 1].c >= CFG.minPrice && mean(b.slice(-20).map((z) => z.c * z.v)) >= CFG.minTurnover));
 console.log(`${data.size} stocks pass the price and liquidity floor`);
 
 const ctxs = new Map(), byStrat = Object.fromEntries(STRATEGIES.map((s) => [s.id, []])), bySymbol = new Map();
@@ -622,20 +673,25 @@ for (const [t, b] of data) {
   for (const s of STRATEGIES) {
     const h = s.fn(x);
     if (!h) continue;
-    byStrat[s.id].push(h); ctxs.set(t, x);
-    if (!bySymbol.has(h.symbol)) bySymbol.set(h.symbol, []);
-    bySymbol.get(h.symbol).push(h);
+    byStrat[s.id].push(h); ctxs.set(t,x);
   }
 }
 console.log(`${trendOk} stocks are above the 200-day EMA with higher highs and higher lows`);
-for (const hs of bySymbol.values()) hs.sort((a, c) => c.score - a.score);
-for (const s of STRATEGIES) byStrat[s.id] = byStrat[s.id].sort((a, c) => c.score - a.score).slice(0, CFG.top);
-for (const s of STRATEGIES) console.log(`${s.name.split(':')[0].padEnd(10)} ${byStrat[s.id].length} candidates`);
+for (const s of STRATEGIES) {
+  const hits=byStrat[s.id].sort(compareHit);
+  byStrat[s.id]=['READY','FRESH_BREAKOUT','FRESH_RECOVERY','EXTENDED'].flatMap(status=>hits.filter(h=>h.status===status).slice(0,CFG.top)).sort(compareHit);
+  for (const h of byStrat[s.id]) {
+    if(!bySymbol.has(h.symbol)) bySymbol.set(h.symbol,[]);
+    bySymbol.get(h.symbol).push(h);
+  }
+  console.log(s.name.split(':')[0]+': '+byStrat[s.id].filter(h=>h.status==='READY').length+' ready; '+byStrat[s.id].filter(isFresh).length+' fresh; '+byStrat[s.id].filter(h=>h.status==='EXTENDED').length+' extended');
+}
+for(const hs of bySymbol.values()) hs.sort(compareHit);
 if (!Object.values(byStrat).some((a) => a.length)) { console.log('No candidates today.'); process.exit(0); }
 
 let regime = 'not checked in demo mode.', extra = '', title = null, ctxOut = ctxs;
 if (BT) {
-  for (const hs of bySymbol.values()) for (const h of hs) h.fwd = forward(h, fullAll.get(h.ticker).slice(cutAt.get(h.ticker) + 1, cutAt.get(h.ticker) + BT));
+  for (const hs of bySymbol.values()) for (const h of hs.filter(isFresh)) h.fwd = forward(h, fullAll.get(h.ticker).slice(cutAt.get(h.ticker) + 1, cutAt.get(h.ticker) + BT));
   let bench = 'not available in demo mode';
   if (!flag('--demo')) {
     const idx = await fetchCandles('^NSEI'), a = idx?.findIndex((z) => z.d === d1), z = idx?.findIndex((q) => q.d === d5);
@@ -648,7 +704,9 @@ if (BT) {
     const fb = fullAll.get(t).slice(0, cutAt.get(t) + BT), c = fb.map((z) => z.c);
     ctxOut.set(t, { ...x, b: fb, n: fb.length, e20: ema(c, 20), e200: ema(c, 200) });
   }
-  extra = backtestHtml(byStrat, bySymbol, BT);
+  const freshByStrat=Object.fromEntries(Object.entries(byStrat).map(([id,hs])=>[id,hs.filter(isFresh)]));
+  const freshBySymbol=new Map([...bySymbol].map(([sym,hs])=>[sym,hs.filter(isFresh)]).filter(([,hs])=>hs.length));
+  extra=backtestHtml(freshByStrat,freshBySymbol,BT);
   for (const s of STRATEGIES) {
     const hs = byStrat[s.id].filter((h) => h.fwd);
     if (hs.length) console.log(`${s.name.split(':')[0].padEnd(10)} avg day-${BT} return ${sg(mean(hs.map((h) => h.fwd.d5)))}, up ${hs.filter((h) => h.fwd.d5 > 0).length}/${hs.length}`);
@@ -662,15 +720,15 @@ if (BT) {
   } else regime = 'could not download the Nifty 50 index. Check the market trend yourself before buying.';
 }
 
-const asof = [...data.values()].map((b) => b[b.length - 1].d).sort().pop();
+const asof=session;
 const stem = BT ? `nse_swing_backtest_${asof}` : `nse_swing_picks_${asof}`;
 buildReport(byStrat, bySymbol, ctxOut, asof, data.size, regime, `${stem}.html`, extra, title);
-const fwdCols = BT ? ',' + Array.from({ length: BT - 1 }, (_, k) => `day${k + 2}_pct`).join(',') + ',best_pct,worst_pct,outcome,R' : '';
-writeFileSync(`${stem}.csv`, 'strategy,symbol,setup,entry,stop,target1,target2,risk_pct,rr,pct_vs_ema20,pct_vs_ema200,volume_x,score,qty' + fwdCols + '\n' +
+const fwdCols = BT ? ',' + Array.from({ length: BT - 1 }, (_, k) => `day${k + 2}_pct`).join(',') + ',best_pct,worst_pct,outcome,R,next_open_fill' : '';
+writeFileSync(`${stem}.csv`, 'strategy,symbol,setup,entry,stop,target1,target2,risk_pct,rr,pct_vs_ema20,pct_vs_ema200,volume_x,score,qty,status,signal_date,close,trigger,max_reference_entry,pct_vs_trigger,day_pct,five_session_pct,true_range_over_atr,reasons' + fwdCols + '\n' +
   Object.entries(byStrat).flatMap(([id, hs]) => hs.map((h) => {
-    const base = [id, h.symbol, h.setup, h.entry, h.stop, h.t1, h.t2, h.riskPct, h.rr, h.e20, h.e200, h.vol, h.score, sizing(h).qty];
-    const f = h.fwd, add = BT ? [...Array.from({ length: BT - 1 }, (_, k) => f?.closes[k] ?? ''), f?.maxGain ?? '', f?.maxDD ?? '', f?.outcome ?? '', f?.R ?? ''] : [];
-    return [...base, ...add].map((v) => (typeof v === 'number' ? +v.toFixed(2) : v)).join(',');
+    const base = [id,h.symbol,h.setup,isFresh(h)?h.entry:null,h.stop,h.t1,h.t2,h.riskPct,h.rr,h.e20,h.e200,h.vol,h.score,isFresh(h)?sizing(h).qty:null,h.status,h.signalDate,h.close,h.trigger,h.maxEntry,h.extension,h.dayPct,h.fivePct,h.atrRatio,h.reasons.join("; ")];
+    const f = h.fwd, add = BT ? [...Array.from({ length: BT - 1 }, (_, k) => f?.closes[k] ?? ''), f?.maxGain ?? '', f?.maxDD ?? '', f?.outcome ?? (isFresh(h)?'No eligible next-open fill':''), f?.R ?? '', f?.fill ?? ''] : [];
+    return [...base,...add].map(v=>{const a=v==null?'':typeof v==='number'?(Number.isFinite(v)?String(+v.toFixed(2)):''):String(v);return /[",\n]/.test(a)?'"'+a.replaceAll('"','""')+'"':a;}).join(',');
   })).join('\n'));
 console.log(`Report: ${stem}.html`);
 if (!flag('--no-open')) exec(`${process.platform === 'win32' ? 'start ""' : process.platform === 'darwin' ? 'open' : 'xdg-open'} "${resolve(`${stem}.html`)}"`);
